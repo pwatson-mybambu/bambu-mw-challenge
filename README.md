@@ -103,9 +103,6 @@ Run the application using Docker Compose:
 docker compose up -d --build
 ```
 
-- Access the API at http://localhost:8000
-- Access the Swagger documentation at http://localhost:8000/api/docs
-
 ### Database migrations
 
 Generate migrations from models (only needed if changes done to models):
@@ -114,7 +111,7 @@ Generate migrations from models (only needed if changes done to models):
 docker compose run --rm notification-service alembic revision --autogenerate -m "create tables"
 ```
 
-Run migrations (needed for creating tables on docker postgresl)
+Run migrations (needed for creating tables on docker postgresql)
 
 ```bash
 docker compose run --rm notification-service alembic upgrade head
