@@ -532,7 +532,7 @@ class UserPreferenceService:
             preference_data: Partial fields to update.
 
         Returns:
-            UserPreference: The upserted preferences row.
+            UserPreference: The created or updated preferences row.
         """
         updated = await self.preference_repo.create_or_update(user_id, preference_data)
 

@@ -65,7 +65,7 @@ def get_user_notification_history(user_id, start_date, end_date, *, page=1, page
 
 ---
 
-## 3) Database indexes (PostgreSQL-friendly)
+## 3) Database indexes (Postgres-friendly)
 **Django model Meta:**
 ```python
 from django.db import models

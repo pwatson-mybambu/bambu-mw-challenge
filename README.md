@@ -117,9 +117,8 @@ Run migrations (needed for creating tables on docker postgresql)
 docker compose run --rm notification-service alembic upgrade head
 ```
 
-4. Access the API at http://localhost:8000
-5. Access the Swagger documentation at http://localhost:8000/api/docs
-
+- Access the API at http://localhost:8000
+- Access the documentation at http://localhost:8000/api/docs, http://localhost:8000/api/redoc
 
 ### Running Tests
 
@@ -192,7 +191,7 @@ curl -X POST "http://localhost:8000/api/v1/notifications/send" \
   -H "Content-Type: application/json" \
   -d '{
     "user_id": "123",
-    "template_id": "welcome_email",
+    "template_id": "<welcome_email_id> : 1",
     "type": "email",
     "content": "Welcome to our service!"
   }'

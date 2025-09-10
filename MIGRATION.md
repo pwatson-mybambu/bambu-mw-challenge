@@ -5,7 +5,7 @@ Migrate notification functionality from the monolith to the **Notification Servi
 
 ## Target Data Model (Delta from Monolith)
 - Tables: `notification_templates`, `notification_logs`, `user_preferences` (clean names).
-- ENUMs (PostgreSQL): `notification_type = {email,sms,push}`, `notification_status = {pending,sent,failed,bounced}` (**lowercase** values).
+- ENUMs (Postgres): `notification_type = {email,sms,push}`, `notification_status = {pending,sent,failed,bounced}` (**lowercase** values).
 - Additions: `notification_logs.content`, `notification_logs.created_at`.
 - Indexing: composite `(user_id, created_at)`; optional filters on `status`.
 - Managed via **Alembic** migrations.

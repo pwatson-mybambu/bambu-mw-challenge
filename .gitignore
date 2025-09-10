@@ -39,6 +39,7 @@ pip-wheel-metadata/
 .pytest_cache/
 .coverage
 .coverage.*
+coverage.*
 htmlcov/
 .mypy_cache/
 .pytype/

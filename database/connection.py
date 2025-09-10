@@ -1,7 +1,7 @@
 """Database connection configuration.
 
 This module exposes the async SQLAlchemy engine, session factory, and helpers
-for working with a PostgreSQL database.
+for working with a Postgres database.
 """
 
 from __future__ import annotations

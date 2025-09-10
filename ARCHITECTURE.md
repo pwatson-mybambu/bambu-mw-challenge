@@ -1,4 +1,4 @@
-# Architecture Documenta
+# Architecture Documentation
 
 ## Overview
 The Notification Service is a containerized microservice that follows clean architecture principles. It delivers notifications across **Email (SMTP)**, **SMS (Twilio)**, and **Push (Firebase)** with templating, user preferences, delivery logging, and event publishing to RabbitMQ. External integrations are **simulated** (non-networked) per the challenge requirements.
@@ -82,7 +82,7 @@ Abstracts persistence concerns and provides a collection-like interface for aggr
 2. `notification_logs` — `user_id`, `template_id`, `type`, `status`, `content`, `sent_at`, `error_message`, `created_at` (index on `(user_id, created_at)`).
 3. `user_preferences` — per-user channel toggles, optional quiet hours (paired constraint), `updated_at`.
 
-**ENUM Types (PostgreSQL)**
+**ENUM Types (Postgres)**
 - `notification_type`: `email | sms | push`
 - `notification_status`: `pending | sent | failed | bounced`
 
@@ -99,7 +99,7 @@ Migrations create ENUMs and ensure model columns use those types.
 **User Preferences**
 - Get and upsert per user.
 
-The API follows RESTful resource modeling with clear separation of concerns between commands (mutations) and queries.
+The API follows REST resource modeling with clear separation of concerns between commands (mutations) and queries.
 
 ## Security & Resilience
 
@@ -124,7 +124,7 @@ The API follows RESTful resource modeling with clear separation of concerns betw
 ## Technology Choices
 - **FastAPI** (with Uvicorn), **Pydantic**
 - **SQLAlchemy (async)** + **asyncpg**, **Alembic**
-- **PostgreSQL**
+- **Postgres**
 - **RabbitMQ** (publisher via **pika**)
 - **Docker / docker-compose**
 - **Pytest**
