@@ -1,3 +1,4 @@
+# core/models.py
 from __future__ import annotations
 
 import enum
@@ -17,56 +18,61 @@ from sqlalchemy import (
     Time,
     func,
 )
-from sqlalchemy.orm import relationship
-
-from database.connection import Base
+from sqlalchemy.orm import DeclarativeBase, relationship
 
 
+# -------------------------
+# Declarative Base (2.0 API)
+# -------------------------
+class Base(DeclarativeBase):
+    """Single metadata registry for all models."""
+    pass
+
+
+# -------------------------
+# Enums
+# -------------------------
 class NotificationType(str, enum.Enum):
-    """Enumeration of notification types."""
-
     EMAIL = "email"
     SMS = "sms"
     PUSH = "push"
 
 
 class NotificationStatus(str, enum.Enum):
-    """Enumeration of notification statuses."""
-
     PENDING = "pending"
     SENT = "sent"
     FAILED = "failed"
     BOUNCED = "bounced"
 
 
+# Reuse the same SQLAlchemy Enum objects across columns (prevents duplicate type DDL on PG)
+NotificationTypeEnum = Enum(
+    NotificationType,
+    name="notification_type",
+    values_callable=lambda e: [m.value for m in e],
+)
+NotificationStatusEnum = Enum(
+    NotificationStatus,
+    name="notification_status",
+    values_callable=lambda e: [m.value for m in e],
+)
+
+
+# -------------------------
+# Models
+# -------------------------
 class NotificationTemplate(Base):
-    """Notification template model.
-
-    Represents a reusable template for notifications.
-    """
-
+    """Reusable template for notifications."""
     __tablename__ = "notification_templates"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), unique=True, nullable=False)
     subject = Column(String(255))
     body = Column(Text, nullable=False)
-    type = Column(
-        Enum(
-            NotificationType,
-            name="notification_type",
-            values_callable=lambda e: [m.value for m in e],
-        ),
-        nullable=False,
-    )
+    type = Column(NotificationTypeEnum, nullable=False)
     variables = Column(JSON)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
-    updated_at = Column(
-        DateTime,
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
-    )
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
     # Relationships
     notifications = relationship(
@@ -76,17 +82,11 @@ class NotificationTemplate(Base):
     )
 
     def __repr__(self) -> str:
-        """Return string representation of the model."""
-
-        return f"<NotificationTemplate(id={self.id}, name='{self.name}', type='{self.type}')>"
+        return f"<NotificationTemplate id={self.id} name={self.name!r} type={getattr(self.type, 'value', self.type)}>"
 
 
 class NotificationLog(Base):
-    """Notification log model.
-
-    Stores each attempt or send record for a notification.
-    """
-
+    """Each send/attempt record."""
     __tablename__ = "notification_logs"
     __table_args__ = (
         Index("ix_notification_logs_user_created_at", "user_id", "created_at"),
@@ -99,23 +99,8 @@ class NotificationLog(Base):
         ForeignKey("notification_templates.id", ondelete="SET NULL"),
         nullable=True,
     )
-    type = Column(
-        Enum(
-            NotificationType,
-            name="notification_type",
-            values_callable=lambda e: [m.value for m in e],
-        ),
-        nullable=False,
-    )
-    status = Column(
-        Enum(
-            NotificationStatus,
-            name="notification_status",
-            values_callable=lambda e: [m.value for m in e],
-        ),
-        nullable=False,
-        default=NotificationStatus.PENDING,
-    )
+    type = Column(NotificationTypeEnum, nullable=False)
+    status = Column(NotificationStatusEnum, nullable=False, default=NotificationStatus.PENDING)
     content = Column(Text)
     sent_at = Column(DateTime)
     error_message = Column(Text)
@@ -130,17 +115,11 @@ class NotificationLog(Base):
     )
 
     def __repr__(self) -> str:
-        """Return string representation of the model."""
-
-        return f"<NotificationLog(id={self.id}, user_id={self.user_id}, status='{self.status}')>"
+        return f"<NotificationLog id={self.id} user_id={self.user_id} status={getattr(self.status, 'value', self.status)}>"
 
 
 class UserPreference(Base):
-    """User preference model.
-
-    Stores channel toggles and optional quiet hours per user.
-    """
-
+    """Channel toggles and optional quiet hours per user."""
     __tablename__ = "user_preferences"
     __table_args__ = (
         # Enforce that quiet hours are either both NULL or both set
@@ -157,14 +136,7 @@ class UserPreference(Base):
     push_enabled = Column(Boolean, nullable=False, default=True)
     quiet_hours_start = Column(Time)
     quiet_hours_end = Column(Time)
-    updated_at = Column(
-        DateTime,
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
-    )
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
     def __repr__(self) -> str:
-        """Return string representation of the model."""
-
-        return f"<UserPreference(id={self.id}, user_id={self.user_id})>"
+        return f"<UserPreference id={self.id} user_id={self.user_id}>"

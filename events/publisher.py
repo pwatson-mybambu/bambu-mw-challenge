@@ -98,11 +98,18 @@ class EventPublisher:
         self._ensure_channel()
 
         msg_id = message_id or str(uuid.uuid4())
+        # Create a more comprehensive event envelope as per Extension 3 requirements
         envelope = {
             "event_id": msg_id,
             "event_type": event_type or routing_key,
-            "timestamp": int(time.time()),
+            "aggregate_id": payload.get("aggregate_id", f"user:{payload.get('user_id', 'unknown')}"),
+            "user_id": payload.get("user_id"),
+            "correlation_id": payload.get("correlation_id", msg_id),
+            "causation_id": payload.get("causation_id", payload.get("correlation_id", "")),
             "payload": payload,
+            "metadata": headers or {},
+            "timestamp": int(time.time()),
+            "version": 1
         }
 
         properties = pika.BasicProperties(
