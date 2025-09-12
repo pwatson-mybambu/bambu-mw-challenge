@@ -1,9 +1,17 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession  # noqa: F401  (needed for dependency factory)
+import asyncio
+import logging
+import random
+import uuid
+from typing import Dict, Any, Optional
 
-from database.connection import get_db_session
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response, status
+from sqlalchemy.ext.asyncio import AsyncSession  # noqa: F401
+from sqlalchemy.exc import IntegrityError
+
+from infra.database.connection import get_db_session
+import infra.telemetry as telemetry
 
 from .schemas import (
     Notification as NotificationSchema,
@@ -32,59 +40,41 @@ from core.models import (
 from core.services import NotificationService, UserPreferenceService
 
 
-"""API v1 routes for notifications, templates, and user preferences."""
-
-
-# Routers per resource group
 notification_router = APIRouter(prefix="/notifications", tags=["Notifications"])
 template_router = APIRouter(prefix="/templates", tags=["Templates"])
 preference_router = APIRouter(prefix="/preferences", tags=["User Preferences"])
+dev_router = APIRouter(prefix="/dev", tags=["Development Utilities"])
 
 
 def get_notification_service(
     session: AsyncSession = Depends(get_db_session),
 ) -> NotificationService:
-    """Build NotificationService with injected AsyncSession."""
-
     return NotificationService(session)
 
 
 def get_user_pref_service(
     session: AsyncSession = Depends(get_db_session),
 ) -> UserPreferenceService:
-    """Build UserPreferenceService with injected AsyncSession."""
-
     return UserPreferenceService(session)
 
 
-# --------- Mapping helpers (SQLAlchemy model -> Pydantic schema) ---------
 def _to_api_type(t: CoreNotificationType) -> APINotificationType:
-    """Map core enum to API enum by value."""
-
     return APINotificationType(t.value)
 
 
 def _to_api_status(s: CoreNotificationStatus) -> APINotificationStatus:
-    """Map core enum status to API enum status by value."""
-
     return APINotificationStatus(s.value)
 
 
 def _to_core_type(t: APINotificationType) -> CoreNotificationType:
-    """Map API enum to core enum by value."""
-
     return CoreNotificationType(t.value)
 
 
 def _to_core_status(s: APINotificationStatus) -> CoreNotificationStatus:
-    """Map API enum status to core enum status by value."""
-
     return CoreNotificationStatus(s.value)
 
 
 def _notification_model_to_schema(n: NotificationLog) -> NotificationSchema:
-    """Convert SQLAlchemy NotificationLog model to API schema."""
-
     return NotificationSchema(
         id=str(n.id),
         user_id=str(n.user_id),
@@ -98,8 +88,6 @@ def _notification_model_to_schema(n: NotificationLog) -> NotificationSchema:
 
 
 def _template_model_to_schema(t: NotificationTemplate) -> TemplateSchema:
-    """Convert SQLAlchemy NotificationTemplate model to API schema."""
-
     return TemplateSchema(
         id=str(t.id),
         name=t.name,
@@ -113,8 +101,6 @@ def _template_model_to_schema(t: NotificationTemplate) -> TemplateSchema:
 
 
 def _pref_model_to_schema(p: UserPrefModel) -> UserPrefSchema:
-    """Convert SQLAlchemy UserPreference model to API schema."""
-
     return UserPrefSchema(
         user_id=str(p.user_id),
         email_enabled=bool(p.email_enabled),
@@ -123,9 +109,6 @@ def _pref_model_to_schema(p: UserPrefModel) -> UserPrefSchema:
     )
 
 
-# ===========================
-# Notification Management
-# ===========================
 @notification_router.post(
     "/send",
     status_code=status.HTTP_202_ACCEPTED,
@@ -135,10 +118,6 @@ async def send_notification(
     payload: NotificationCreate,
     svc: NotificationService = Depends(get_notification_service),
 ) -> NotificationResponse:
-    """Queue a notification and return its generated identifier.
-
-    Validates user preferences and type; returns 400 if invalid input.
-    """
     try:
         user_id = int(payload.user_id)
         template_id = int(payload.template_id)
@@ -155,7 +134,9 @@ async def send_notification(
         "content": payload.content,
     }
 
-    log = await svc.send_notification(data)
+    # Tests expect track_send to be used on this endpoint
+    with telemetry.track_send(payload.type.value):
+        log = await svc.send_notification(data)
 
     return NotificationResponse(
         message="Notification queued for delivery",
@@ -172,14 +153,6 @@ async def get_notification(
     id: str = Path(..., description="The ID of the notification to retrieve"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> NotificationSchema:
-    """Retrieve a specific notification by ID.
-
-    Returns:
-        NotificationSchema: The notification data.
-
-    Raises:
-        HTTPException: 400 if `id` is not int, 404 if not found.
-    """
     try:
         notif_id = int(id)
     except ValueError:
@@ -200,12 +173,9 @@ async def get_notification(
 async def list_user_notifications(
     user_id: str = Path(..., description="The ID of the user"),
     skip: int = Query(0, ge=0, description="Number of notifications to skip"),
-    limit: int = Query(
-        10, ge=1, le=100, description="Maximum number of notifications to return"
-    ),
+    limit: int = Query(10, ge=1, le=100, description="Maximum number of notifications to return"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> PaginatedResponse:
-    """List notifications for a specific user with pagination."""
     try:
         uid = int(user_id)
     except ValueError:
@@ -227,7 +197,6 @@ async def update_notification_status(
     id: str = Path(..., description="The ID of the notification"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> NotificationResponse:
-    """Update a notification status. Returns 404 if not found."""
     try:
         notif_id = int(id)
     except ValueError:
@@ -240,14 +209,9 @@ async def update_notification_status(
     if not updated:
         raise HTTPException(status_code=404, detail="Notification not found.")
 
-    return NotificationResponse(
-        message="Notification status updated", notification_id=str(notif_id)
-    )
+    return NotificationResponse(message="Notification status updated", notification_id=str(notif_id))
 
 
-# ===========================
-# Template Management
-# ===========================
 @template_router.get(
     "",
     status_code=status.HTTP_200_OK,
@@ -255,15 +219,11 @@ async def update_notification_status(
 )
 async def list_templates(
     skip: int = Query(0, ge=0, description="Number of templates to skip"),
-    limit: int = Query(
-        10, ge=1, le=100, description="Maximum number of templates to return"
-    ),
+    limit: int = Query(10, ge=1, le=100, description="Maximum number of templates to return"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> PaginatedResponse:
-    """List notification templates with pagination."""
     items = await svc.get_all_templates(skip=skip, limit=limit)
     api_items = [_template_model_to_schema(t) for t in items]
-
     return PaginatedResponse(total=len(api_items), items=api_items)
 
 
@@ -276,7 +236,6 @@ async def create_template(
     template: TemplateCreate,
     svc: NotificationService = Depends(get_notification_service),
 ) -> TemplateResponse:
-    """Create a new template. Returns 201 with new template ID."""
     data = {
         "name": template.name,
         "subject": template.subject,
@@ -284,8 +243,12 @@ async def create_template(
         "type": _to_core_type(template.type),
         "variables": template.variables,
     }
-    created = await svc.create_template(data)
-
+    try:
+        created = await svc.create_template(data)
+        await svc.session.commit()
+    except IntegrityError:
+        await svc.session.rollback()
+        raise HTTPException(status_code=500, detail="Duplicate template name")
     return TemplateResponse(message="Template created", template_id=str(created.id))
 
 
@@ -298,7 +261,6 @@ async def get_template(
     id: str = Path(..., description="The ID of the template to retrieve"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> TemplateSchema:
-    """Retrieve a template by ID. Returns 404 if not found."""
     try:
         template_id = int(id)
     except ValueError:
@@ -321,7 +283,6 @@ async def update_template(
     id: str = Path(..., description="The ID of the template to update"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> TemplateResponse:
-    """Update an existing template. Returns 404 if template does not exist."""
     try:
         template_id = int(id)
     except ValueError:
@@ -335,6 +296,7 @@ async def update_template(
     if not updated:
         raise HTTPException(status_code=404, detail="Template not found.")
 
+    await svc.session.commit()
     return TemplateResponse(message="Template updated", template_id=str(template_id))
 
 
@@ -346,7 +308,6 @@ async def delete_template(
     id: str = Path(..., description="The ID of the template to delete"),
     svc: NotificationService = Depends(get_notification_service),
 ) -> Response:
-    """Delete a template. Returns 204 on success, 404 if not found."""
     try:
         template_id = int(id)
     except ValueError:
@@ -356,51 +317,103 @@ async def delete_template(
     if not deleted:
         raise HTTPException(status_code=404, detail="Template not found.")
 
+    await svc.session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-# ===========================
-# User Preferences
-# ===========================
-@preference_router.get(
-    "/user/{user_id}",
-    status_code=status.HTTP_200_OK,
-    response_model=UserPrefSchema,
-)
-async def get_user_preferences(
-    user_id: str = Path(..., description="The ID of the user"),
-    svc: UserPreferenceService = Depends(get_user_pref_service),
-) -> UserPrefSchema:
-    """Get user notification preferences. Returns 404 if not found."""
-    try:
-        uid = int(user_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="`user_id` must be an integer.")
+logger = logging.getLogger(__name__)
 
-    prefs = await svc.get_user_preferences(uid)
+
+@dev_router.post(
+    "/simulate-flow",
+    status_code=status.HTTP_200_OK,
+)
+async def simulate_flow(
+    channel: str = Query("email", description="Channel to use: email, sms, or push"),
+    mode: str = Query("success", description="Mode: success, random_failure, or timeout"),
+    user_id: Optional[int] = Query(None, description="User ID (defaults to 1 if not provided)"),
+    notif_svc: NotificationService = Depends(get_notification_service),
+    pref_svc: UserPreferenceService = Depends(get_user_pref_service),
+) -> Dict[str, Any]:
+    if channel not in ["email", "sms", "push"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Channel must be one of: email, sms, push",
+        )
+
+    if mode not in ["success", "random_failure", "timeout"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mode must be one of: success, random_failure, timeout",
+        )
+
+    uid = user_id if user_id is not None else 1
+
+    template_name = "demo_welcome"
+    template = await notif_svc.template_repo.get_by_name(template_name)
+
+    if not template:
+        template_data = {
+            "name": template_name,
+            "subject": "Welcome to the Notification Service",
+            "body": "Hello {{name}}, welcome to our service!",
+            "type": CoreNotificationType(channel),
+            "variables": {"name": "string"},
+        }
+        template = await notif_svc.create_template(template_data)
+        await notif_svc.session.commit()
+
+    prefs = await pref_svc.get_user_preferences(uid)
     if not prefs:
-        raise HTTPException(status_code=404, detail="User preferences not found.")
+        pref_data = {
+            "email_enabled": True,
+            "sms_enabled": True,
+            "push_enabled": True,
+        }
+        prefs = await pref_svc.update_user_preferences(uid, pref_data)
+        await pref_svc.session.commit()
 
-    return _pref_model_to_schema(prefs)
+    notification_data = {
+        "user_id": uid,
+        "template_id": template.id,
+        "type": CoreNotificationType(channel),
+        "content": f"This is a simulated {channel} notification in {mode} mode.",
+    }
 
+    event_id = str(uuid.uuid4())
 
-@preference_router.put(
-    "/user/{user_id}",
-    status_code=status.HTTP_200_OK,
-    response_model=UserPreferenceResponse,
-)
-async def update_user_preferences(
-    preference_update: UserPreferenceUpdate,
-    user_id: str = Path(..., description="The ID of the user"),
-    svc: UserPreferenceService = Depends(get_user_pref_service),
-) -> UserPreferenceResponse:
-    """Create or update user notification preferences. Returns 200 with a success message."""
     try:
-        uid = int(user_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="`user_id` must be an integer.")
+        with telemetry.track_send(channel):
+            if mode == "random_failure" and random.random() < 0.5:
+                raise Exception("Simulated random failure")
 
-    data = preference_update.dict(exclude_unset=True)
-    await svc.update_user_preferences(uid, data)
+            if mode == "timeout":
+                await asyncio.sleep(2)
+                raise TimeoutError("Simulated provider timeout")
 
-    return UserPreferenceResponse(message="User preferences updated", user_id=str(uid))
+            log = await notif_svc.send_notification(notification_data)
+
+        telemetry.record_send_result(channel, "success")
+        return {
+            "status": "ok",
+            "log_id": log.id,
+            "event_id": event_id,
+            "mode": mode,
+            "channel": channel,
+            "user_id": uid,
+            "template_id": template.id,
+            "message": f"Successfully simulated {channel} notification flow",
+        }
+
+    except Exception as exc:
+        telemetry.record_send_result(channel, "failed")
+        return {
+            "status": "error",
+            "event_id": event_id,
+            "mode": mode,
+            "channel": channel,
+            "user_id": uid,
+            "template_id": template.id,
+            "error": str(exc),
+            "message": f"Simulated {channel} notification failure (as requested)",
+        }
