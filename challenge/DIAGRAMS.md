@@ -3,7 +3,7 @@
 ## Current vs Proposed Architecture
 
 ### Current Monolithic (context)
-![img_1.png](images/img_1.png)
+![img_1.png](../images/img_1.png)
 ```mermaid
 graph TD
   Client --> Monolith
@@ -20,7 +20,7 @@ graph TD
 ```
 
 ### Target Microservice (this project)
-![img_2.png](images/img_2.png)
+![img_2.png](../images/img_2.png)
 ```mermaid
 graph TD
   Client --> API[Notification Service / FastAPI]
@@ -41,7 +41,7 @@ graph TD
 ## Key Sequence Flows
 
 ### Send Notification
-![img_3.png](images/img_3.png)
+![img_3.png](../images/img_3.png)
 ```mermaid
 sequenceDiagram
   participant C as Client
@@ -83,7 +83,7 @@ sequenceDiagram
 ```
 
 ### Update User Preferences
-![img_4.png](images/img_4.png)
+![img_4.png](../images/img_4.png)
 ```mermaid
 sequenceDiagram
   participant C as Client
@@ -107,7 +107,7 @@ sequenceDiagram
 ```
 
 ## Database Schema
-![img_5.png](images/img_5.png)
+![img_5.png](../images/img_5.png)
 ```mermaid
 erDiagram
   notification_templates {

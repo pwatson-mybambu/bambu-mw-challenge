@@ -32,10 +32,11 @@ Encapsulates business rules and domain modeling.
   - `UserPreferenceService` — per-user preference management.
   - **Resilience**: `CircuitBreaker` and `retry` (exponential backoff) around adapter calls; best-effort `session.rollback()` on failures to keep retries healthy.
 
-### Data Access Layer
-Owns database connectivity and schema evolution.
-- `database/connection.py` — async engine/session (SQLAlchemy + asyncpg), connection pool tuning suitable for async workloads.
-- `database/migrations/` — Alembic migrations defining tables and creating Postgres **ENUM** types used by the models.
+### Infrastructure Layer
+Owns database connectivity, schema evolution, and observability.
+- `infra/database/connection.py` — async engine/session (SQLAlchemy + asyncpg), connection pool tuning suitable for async workloads.
+- `infra/database/migrations/` — Alembic migrations defining tables and creating Postgres **ENUM** types used by the models.
+- `infra/telemetry.py` — Prometheus metrics and OpenTelemetry tracing for observability.
 
 ### Adapter Layer (Simulated)
 Encapsulates external provider integrations behind minimal, simulated implementations.
