@@ -323,13 +323,42 @@ docker compose exec -T postgres psql -U postgres -c "CREATE DATABASE notificatio
 docker compose run --rm -e TEST_DATABASE_URL="postgresql+asyncpg://postgres:postgres@postgres:5432/notification_service_test" notification-service pytest
 ```
 
-Overall implemented tests:
-- API happy paths and validation errors
-- Template render edge cases
-- Provider retry + circuit breaker
-- Event publish/consume + idempotency + DLQ
-- Metrics exposed and counters increment
-- Health endpoints and readiness gating
+#### Notifications API
+- Happy paths (202 on `/notifications/send`) and validation (bad IDs → 400).
+- Preference-gated sends (disabled channel → 400).
+- Error mapping: provider timeouts → 503, adapter errors → 502, invalid template → 400.
+- Status updates, per-user listing, and single-item fetch (404 on not found).
+- Events published on created/sent/failed with correct payloads.
+
+#### Templates
+- Full CRUD + list.
+- Not-found paths return 404; duplicate name guarded.
+
+#### User Preferences
+- GET returns enabled flags.
+- PUT accepts string quiet-hours (service parses to time), persists correctly.
+- 404 on updating non-existent users (API contract), bad IDs → 400.
+
+#### Provider Resilience
+- Retry decorator shape (backoff, attempts, rollback on failure).
+- Circuit breaker closed/half-open/open behavior.
+- Adapter exceptions surfaced/wrapped as expected.
+
+#### Events & Idempotency
+- Publish/consume flow exercised; idempotency and DLQ behavior validated.
+
+#### Metrics
+- `/metrics` endpoint exposed.
+- Counters increment on send success/fail.
+
+#### Health & Readiness
+- Liveness/startup/ready endpoints.
+- Dependency gating (DB/broker), draining mode blocks readiness.
+
+#### Dev Simulate Flow
+- `success` / `random_failure` / `timeout` modes.
+- Auto-provisions demo template and prefs; strict input validation.
+
 
 ---
 

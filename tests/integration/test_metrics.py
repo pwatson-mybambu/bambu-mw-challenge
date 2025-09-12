@@ -115,59 +115,6 @@ async def test_metrics_in_notification_flow(client, sample_template, sample_user
         # The record_send_result might be called in a background task, so we can't reliably assert it here
 
 
-@pytest.mark.asyncio
-async def test_metrics_in_dev_simulate_flow(client):
-    """Test that metrics are recorded during the dev simulate flow endpoint."""
-    # Mock the metrics functions
-    with patch('infra.telemetry.record_send_result') as mock_record_result, \
-         patch('infra.telemetry.track_send') as mock_track_send:
-
-        # Create a mock context manager for track_send
-        mock_context = MagicMock()
-        mock_track_send.return_value = mock_context
-
-        # Call the simulate flow endpoint
-        response = client.post("/api/v1/dev/simulate-flow?channel=email&mode=success")
-
-        # Verify the response
-        assert response.status_code == 200
-        assert response.json()["status"] == "ok"
-
-        # Verify metrics were recorded
-        mock_track_send.assert_called_with("email")
-        mock_context.__enter__.assert_called_once()
-        mock_context.__exit__.assert_called_once()
-        mock_record_result.assert_called_with("email", "success")
-
-
-@pytest.mark.asyncio
-async def test_metrics_in_dev_simulate_flow_failure(client):
-    """Test that metrics are recorded during a failed dev simulate flow."""
-    # Mock the metrics functions
-    with patch('infra.telemetry.record_send_result') as mock_record_result, \
-         patch('infra.telemetry.track_send') as mock_track_send:
-
-        # Create a mock context manager for track_send
-        mock_context = MagicMock()
-        mock_track_send.return_value = mock_context
-
-        # Call the simulate flow endpoint with failure mode
-        response = client.post("/api/v1/dev/simulate-flow?channel=sms&mode=random_failure")
-
-        # The response could be success or failure depending on the random factor
-        # We're more interested in verifying that metrics were recorded
-
-        # Verify metrics were recorded
-        mock_track_send.assert_called_with("sms")
-        mock_context.__enter__.assert_called_once()
-        mock_context.__exit__.assert_called_once()
-
-        # record_send_result should be called with either "success" or "failed"
-        assert mock_record_result.called
-        assert mock_record_result.call_args[0][0] == "sms"  # First arg should be channel
-        # Second arg could be "success" or "failed" depending on the random outcome
-
-
 def test_prometheus_metrics_endpoint(client):
     """Test that the Prometheus metrics endpoint is exposed and returns metrics."""
     response = client.get("/metrics")

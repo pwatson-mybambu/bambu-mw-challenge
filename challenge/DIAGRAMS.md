@@ -3,7 +3,7 @@
 ## Current vs Proposed Architecture
 
 ### Current Monolithic (context)
-![img_1.png](../images/img_1.png)
+![img_1.png](images/img_1.png)
 ```mermaid
 graph TD
   Client --> Monolith
@@ -20,28 +20,33 @@ graph TD
 ```
 
 ### Target Microservice (this project)
-![img_2.png](../images/img_2.png)
+![img_2.png](images/img_2.png)
 ```mermaid
 graph TD
   Client --> API[Notification Service / FastAPI]
-  API --> DB[PostgreSQL]
-  API --> MQ[RabbitMQ]
-  API --> SMTP[Email: SMTP]
-  API --> TW[SMS: Twilio]
-  API --> FB[Push: Firebase]
 
   subgraph Notification_Service
     APIL[API Layer]
     Core[Core (Services, Repos)]
     Adp[Adapters]
-    Ev[Events]
+    Ev[Events (Publisher)]
     Data[Data Access]
   end
+
+  API -->|async SQLAlchemy| DB[(PostgreSQL)]
+  API -->|publish| EX[(RabbitMQ: notifications)]
+  EX -->|consume| Worker[Event Consumer]
+  EX -.->|dead-letter| DLQ[(notifications.dlq)]
+  Worker -->|idempotency store| Store[(processed_events DB)]
+
+  API --> SMTP[Email (SMTP mock)]
+  API --> TW[SMS (Twilio mock)]
+  API --> FB[Push (Firebase mock)]
 ```
 ## Key Sequence Flows
 
 ### Send Notification
-![img_3.png](../images/img_3.png)
+![img_3.png](images/img_3.png)
 ```mermaid
 sequenceDiagram
   participant C as Client
@@ -55,6 +60,7 @@ sequenceDiagram
 
   C->>API: POST /notifications/send
   API->>S: send_notification()
+
   S->>R: get_user_preferences()
   R->>DB: SELECT
   DB-->>R: prefs
@@ -70,20 +76,24 @@ sequenceDiagram
   DB-->>R: id
   R-->>S: log
 
+  S->>PUB: publish(notification.created)
+  PUB->>MQ: topic publish
+
   S->>AD: dispatch via SMTP/Twilio/Firebase
   alt success
     S->>R: update_notification_status(SENT)
+    S->>PUB: publish(notification.sent)
   else failure / breaker open
     S->>R: update_notification_status(FAILED)
+    S->>PUB: publish(notification.failed)
   end
 
-  S->>PUB: publish(notification.sent|failed)
   PUB->>MQ: topic publish
   S-->>API: 202 Accepted (id)
 ```
 
 ### Update User Preferences
-![img_4.png](../images/img_4.png)
+![img_4.png](images/img_4.png)
 ```mermaid
 sequenceDiagram
   participant C as Client
@@ -107,7 +117,7 @@ sequenceDiagram
 ```
 
 ## Database Schema
-![img_5.png](../images/img_5.png)
+![img_5.png](images/img_5.png)
 ```mermaid
 erDiagram
   notification_templates {
@@ -116,9 +126,9 @@ erDiagram
     VARCHAR(255) subject
     TEXT body
     ENUM notification_type type
-    JSONB variables
+    JSON variables
     TIMESTAMP created_at
-    TIMESTAMP updated_at updated_at
+    TIMESTAMP updated_at
   }
 
   notification_logs {
@@ -130,7 +140,7 @@ erDiagram
     TEXT content
     TIMESTAMP sent_at
     TEXT error_message
-    JSONB meta_data
+    JSON meta_data
     TIMESTAMP created_at
   }
 

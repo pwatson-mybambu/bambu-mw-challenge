@@ -1,138 +1,212 @@
 # Architecture Documentation
 
+---
+
 ## Overview
-The Notification Service is a containerized microservice that follows clean architecture principles. It delivers notifications across **Email (SMTP)**, **SMS (Twilio)**, and **Push (Firebase)** with templating, user preferences, delivery logging, and event publishing to RabbitMQ. External integrations are **simulated** (non-networked) per the challenge requirements.
+The Notification Service is a containerized FastAPI microservice built with **clean architecture**. It delivers notifications across **Email**, **SMS**, and **Push** via **simulated adapters**. It persists **templates**, **logs**, and **user preferences** in PostgreSQL and emits **domain events** to RabbitMQ.
 
-## Architectural Principles
-1. **Separation of Concerns** — clear layering: API / Core / Data / Adapters / Events.
-2. **Dependency Inversion** — API depends on service/repository abstractions rather than concrete infra.
-3. **Single Responsibility** — each module focuses on one job.
-4. **Open/Closed** — extend via new adapters/handlers without modifying core flows.
-5. **Interface Segregation** — repositories and adapters expose narrow, targeted interfaces.
+The app is **stateless**, exposes **health/metrics**, supports **graceful shutdown**, and uses **OpenTelemetry** initialization for tracing.
 
-## Architecture Layers
+---
 
-### API Layer
-Handles HTTP I/O, routing, and validation (FastAPI).
-- `api/v1/routes.py` — endpoints with **dependency factories** (`get_notification_service`, `get_user_pref_service`) to inject `AsyncSession` cleanly and avoid type-resolution issues.
-- `api/v1/schemas.py` — Pydantic request/response models and enums.
-- `api/v1/middleware.py` — lightweight **Auth**, **RateLimit**, and **Request Logging** middleware.
+## Architecture Layers & Key Modules
 
-**Notes**
-- Health endpoint provided for liveness.
+### API Layer (`api/v1/`)
+- `routes.py` — REST endpoints for notifications, templates, user preferences, and a **dev** endpoint (`/dev/simulate-flow`).
+- `schemas.py` — Pydantic models & enums for request/response.
+- `middleware.py` —
+  - `AuthMiddleware` (placeholder): extracts a Bearer token (if present) and stores `request.state.user_id` (no JWT validation).
+  - `RateLimitMiddleware` (placeholder): adds static rate‑limit headers.
+  - `LoggingMiddleware`: request/response logs with `X-Request-ID` header.
+- Health endpoints are wired in `main.py` (not in `api/v1`).
 
-### Core Layer
-Encapsulates business rules and domain modeling.
-- `core/models.py` — SQLAlchemy ORM models:
-  - `NotificationTemplate`, `NotificationLog`, `UserPreference`.
-  - Postgres **ENUM** types: `notification_type (email|sms|push)` and `notification_status (pending|sent|failed|bounced)`; schema aligns with **lowercase** enum values.
-- `core/repositories.py` — repository pattern (`BaseRepository` + model-specific repos) to abstract persistence.
-- `core/services.py` — use cases and orchestration:
-  - `NotificationService` — template CRUD, queue/send notifications, status updates, and event publishing.
-  - `UserPreferenceService` — per-user preference management.
-  - **Resilience**: `CircuitBreaker` and `retry` (exponential backoff) around adapter calls; best-effort `session.rollback()` on failures to keep retries healthy.
+### Core Layer (`core/`)
+- `models.py` — SQLAlchemy models & Postgres ENUMs:
+  - `NotificationTemplate`, `NotificationLog`, `UserPreference`
+  - ENUMs: `notification_type (email|sms|push)`, `notification_status (pending|sent|failed|bounced)`
+- `repositories.py` — repositories per aggregate (`BaseRepository`, + specific repos).
+- `services.py` — business logic:
+  - `NotificationService` (send, CRUD, preference checks, events, circuit breaker, retry)
+  - `UserPreferenceService` (get/update preferences, emits `preference.updated`)
 
-### Infrastructure Layer
-Owns database connectivity, schema evolution, and observability.
-- `infra/database/connection.py` — async engine/session (SQLAlchemy + asyncpg), connection pool tuning suitable for async workloads.
-- `infra/database/migrations/` — Alembic migrations defining tables and creating Postgres **ENUM** types used by the models.
-- `infra/telemetry.py` — Prometheus metrics and OpenTelemetry tracing for observability.
+### Infrastructure (`infra/`)
+- `database/connection.py` — async SQLAlchemy engine/session provider.
+- `database/migrations/` — Alembic migrations.
+- `telemetry.py` — Prometheus metrics helpers and OpenTelemetry setup used by `main.py` and routes (e.g., `track_send`, `record_send_result`).
 
-### Adapter Layer (Simulated)
-Encapsulates external provider integrations behind minimal, simulated implementations.
-- `adapters/email.py` — **SMTP** email adapter: logs intent, returns fake provider response.
-- `adapters/sms.py` — **Twilio** SMS adapter: logs intent, returns fake provider response.
-- `adapters/push.py` — **Firebase** push adapter: logs intent, returns fake provider response.
+### Adapters (`adapters/`)
+- `email.py`, `sms.py`, `push.py` — provider mocks (no external network calls).
 
-Adapters are invoked by `NotificationService` based on `NotificationType`, after optional template expansion.
+### Events (`events/`)
+- `publisher.py` — `EventPublisher` (RabbitMQ via `pika`), JSON envelope, basic retries.
+- `consumer.py` — `EventConsumer` (RabbitMQ via `pika`), handler registry, **DLQ**, **idempotency** using a `processed_events` store (SQLite by default via SQLAlchemy) plus in‑memory cache.
 
-### Event Layer
-Asynchronous domain events for loose coupling.
-- `events/publisher.py` — RabbitMQ publisher (via `pika`) to a durable **topic** exchange `notifications`. Typical routing keys:
-  - `notification.created`, `notification.sent`, `notification.failed`
-  - `preference.updated`
-- `events/consumer.py` — minimal scaffold for subscribing workers (optional in this challenge).
+### Application Entry (`main.py`)
+- FastAPI factory with **lifespan**: startup/readiness gates, **graceful shutdown**, **metrics** mount, **tracing** setup, and **in‑flight** protection.
 
-## Integration Patterns
+---
+
+## HTTP API
+
+Base URL: `http://localhost:8000`
+
+### System
+- `GET /` — service welcome & doc links
+- `GET /health/live` — liveness (no dependencies)
+- `GET /health/startup` — startup complete gate
+- `GET /health/ready` — readiness (DB & RabbitMQ probed; fails while draining)
+- `GET /metrics` — Prometheus exposition
+- **Docs**: `GET /api/docs` (Swagger UI), `GET /api/redoc`, `GET /api/openapi.json`
+
+### Notifications (`/api/v1/notifications`)
+- `POST /send` → **202 Accepted**
+  - Validates `user_id`, `template_id` as integers and `type` as enum.
+  - Preference gates (disabled channel → **400**).
+  - Error mapping:
+    - `ProviderTimeoutError` → **503**
+    - `AdapterError` (email/sms/push) → **502**
+    - `InvalidTemplateError` → **400**
+    - Unexpected → **500**
+  - Emits `notification.created` (always), then `notification.sent` or `notification.failed`.
+- `GET /{id}` → **200** / **404**
+- `GET /user/{user_id}?skip&limit` → **200** (paginated list)
+- `PUT /{id}/status` → **200** / **404**
+
+### Templates (`/api/v1/templates`)
+- `GET /` (paginated)
+- `POST /` → **201** (duplicate name currently returns **500** via `IntegrityError` path)
+- `GET /{id}` → **200** / **404**
+- `PUT /{id}` → **200** / **404**
+- `DELETE /{id}` → **204** / **404**
+
+### User Preferences (`/api/v1/preferences`)
+- `GET /user/{user_id}` → **200** / **404**
+- `PUT /user/{user_id}` → **200** (parses `quiet_hours_*` `"HH:MM:SS"` strings to `time`)
+
+### Dev Utility (`/api/v1/dev`)
+- `POST /simulate-flow?channel={email|sms|push}&mode={success|random_failure|timeout}&user_id=`
+  - Auto‑creates a demo template if missing and ensures prefs.
+  - Sends via adapter mocks; persists `NotificationLog`.
+  - Publishes events; increments metrics via `infra.telemetry` helpers.
+  - Returns JSON with `log_id` and `event_id`.
+
+---
+
+## Domain & Persistence
+
+### Models (selected fields)
+- **NotificationTemplate**
+  - `id`, `name (unique)`, `subject`, `body`, `type (ENUM)`, `variables (JSON)`
+  - `created_at`, `updated_at`
+- **NotificationLog**
+  - `id`, `user_id`, `template_id (FK, SET NULL)`, `type (ENUM)`, `status (ENUM)`
+  - `content`, `sent_at`, `error_message`, `meta_data (JSON)`
+  - `created_at`
+  - Index: `("user_id", "created_at")` (desc by query order)
+- **UserPreference**
+  - `id`, `user_id (unique)`
+  - `email_enabled`, `sms_enabled`, `push_enabled`
+  - `quiet_hours_start`, `quiet_hours_end`
+  - `updated_at`
+  - Check constraint: `(quiet_hours_start IS NULL) = (quiet_hours_end IS NULL)`
+
+### Repositories
+- Generic CRUD via `BaseRepository`.
+- Specific queries:
+  - `NotificationTemplateRepository.get_by_name(name)`
+  - `NotificationLogRepository.get_by_user_id(user_id, skip, limit)`
+  - `UserPreferenceRepository.get_by_user_id(user_id)` / `create_or_update(user_id, data)`
+
+---
+
+## Resilience (Extension 2)
+
+### Health Probes
+- **Liveness**: returns static `{"status":"alive"}`.
+- **Startup**: true after app initialization completes.
+- **Readiness**:
+  - Blocks while **draining** or not accepting traffic.
+  - Probes Postgres and RabbitMQ via TCP connect (host/port extracted from env).
+
+### Graceful Shutdown
+- On `SIGTERM`: sets **draining**, stops being ready; an **in‑flight** counter waits (bounded) for requests to finish; then closes resources.
 
 ### Circuit Breaker
-Protects the system from cascading failures in downstream adapters.
-- States: `closed`, `open`, `half-open`.
-- Configurable thresholds and timeouts.
-- Applied around adapter dispatch in `NotificationService`.
+- States: `closed` ↔ `open` ↔ `half-open` (limited probes).
+- Parameters: `failure_threshold`, `timeout`, `half_open_attempts`.
+- Applied to adapter dispatch (`NotificationService._send_notification_via_adapter`).
 
-### Retry with Exponential Backoff
-Mitigates transient faults.
-- Decorator with `max_attempts`, `backoff_factor`, `max_delay`.
-- Performs best-effort SQLAlchemy `session.rollback()` between attempts.
+### Retries
+- `@retry(max_attempts=3, backoff_factor=1, max_delay=30)` around `send_notification`.
+- Best‑effort DB `session.rollback()` between attempts (if present).
+- 4xx `HTTPException` are **not retried**.
 
-### Event-Driven Communication
-Domain events emitted to RabbitMQ enable asynchronous processing and decoupling.
-- Exchange: `notifications` (topic, durable).
-- Routing keys reflect domain actions (created/sent/failed/updated).
+### Metrics & Logging
+- Prometheus metrics via `infra.telemetry`:
+  - send counters, duration histogram, queue size gauge, error counters (as defined in code).
+  - In routes, `track_send(channel)` context and `record_send_result(channel, status)` are used.
+- Structured logs (stdout). `LoggingMiddleware` adds `X-Request-ID` per request.
 
-### Repository Pattern
-Abstracts persistence concerns and provides a collection-like interface for aggregates.
-- Shared CRUD in `BaseRepository`.
-- Targeted queries in specialized repositories (e.g., `get_by_user_id` for logs).
+### Tracing
+- `infra.telemetry.setup_tracing(app)` is called at startup (OTel initialization).
 
-## Database Schema
+---
 
-**Tables**
-1. `notification_templates` — `name`, `subject`, `body`, `type`, `variables`, timestamps.
-2. `notification_logs` — `user_id`, `template_id`, `type`, `status`, `content`, `sent_at`, `error_message`, `created_at` (index on `(user_id, created_at)`).
-3. `user_preferences` — per-user channel toggles, optional quiet hours (paired constraint), `updated_at`.
+## Event Streaming (Extension 3)
 
-**ENUM Types (Postgres)**
-- `notification_type`: `email | sms | push`
-- `notification_status`: `pending | sent | failed | bounced`
+### Publisher (`events/publisher.py`)
+- RabbitMQ **topic** exchange (durable), default name: `notifications`.
+- JSON **envelope** published with fields:
+  - `event_id`, `event_type`, `aggregate_id` (defaults to `user:{user_id}`), `user_id`,
+  - `correlation_id`, `causation_id`, `payload`, `metadata`, `timestamp`, `version`.
+- Basic retries with exponential backoff and reconnect.
 
-Migrations create ENUMs and ensure model columns use those types.
+**Routing keys used by the service**
+- `notification.created`
+- `notification.sent`
+- `notification.failed`
+- `preference.updated`
 
-## API Design (High-Level)
+### Consumer (`events/consumer.py`)
+- Declares queue (default `notifications`), binds keys (default `#`), sets **prefetch**.
+- **DLQ** enabled by default (`{queue}.dlq`) via dead‑letter arguments.
+- **Idempotency**: stores processed `event_id` in memory and optionally a DB table `processed_events` (SQLAlchemy). Replays are skipped.
+- Handler registry supports sync/async handlers.
 
-**Notifications**
-- Send (enqueue/dispatch simulated), get by id, list by user (paginated), update status.
+> Delivery semantics: **at‑least‑once** with **idempotent** consumers; no transactional outbox/CDC in the producer.
 
-**Templates**
-- CRUD with pagination on list.
+---
 
-**User Preferences**
-- Get and upsert per user.
+## Security
+- **Auth**: placeholder only (no JWT validation, no API key). `request.state.user_id` is set to the Bearer token string or `"anonymous"`.
+- **CORS**: `allow_origins=["*"]` (development‑friendly).
 
-The API follows REST resource modeling with clear separation of concerns between commands (mutations) and queries.
-
-## Security & Resilience
-
-**Security**
-- Authentication middleware is a placeholder for JWT integration.
-- Rate limiting middleware surfaces headers and can be backed by a shared store.
-
-**Resilience**
-- Adapter calls wrapped with retry + circuit breaker.
-- Errors mapped to appropriate HTTP responses at the API boundary.
-- Service publishes failure events for downstream handling.
-
-## Observability
-- Centralized logging configuration (stdout) for application, adapters, and event publisher.
-- Health endpoint suitable for container liveness probes; deeper readiness checks can include DB/broker if required.
+---
 
 ## Scalability
-- Async I/O (FastAPI, SQLAlchemy async) for high concurrency.
-- Stateless service enabling horizontal scaling.
-- Connection pooling and message broker for decoupled workloads.
+- Async FastAPI + async SQLAlchemy.
+- Stateless pods (horizontal scale).
+- Connection pooling tuned in `infra/database/connection.py` (see code).
+- Broker absorbs bursts; consumer prefetch controls back‑pressure.
 
-## Technology Choices
-- **FastAPI** (with Uvicorn), **Pydantic**
-- **SQLAlchemy (async)** + **asyncpg**, **Alembic**
-- **Postgres**
-- **RabbitMQ** (publisher via **pika**)
-- **Docker / docker-compose**
-- **Pytest**
+---
 
-## Trade-offs & Decisions
-- **Async** for throughput vs. added complexity in flow control and testing.
-- **ORM** for maintainability vs. raw SQL performance.
-- **REST** for simplicity and tooling vs. GraphQL flexibility.
-- **Single-provider adapters** (SMTP/Twilio/Firebase) to minimize configuration surface and keep the challenge focused.
-- **RabbitMQ-only** eventing (no Kafka) to reduce operational overhead while preserving decoupling.
+## Operations
+
+- **Docs**: `/api/docs`, `/api/redoc`, `/api/openapi.json`
+- **Health**: `/health/live`, `/health/startup`, `/health/ready`
+- **Metrics**: `/metrics`
+- **Shutdown**: container sends SIGTERM → service drains → exits cleanly
+
+Log correlation:
+- Middleware adds `X-Request-ID` and logs request/response with timing.
+
+---
+
+## Future Options (not implemented)
+- Transactional **Outbox** & **CDC** for publish guarantees.
+- Kafka as an alternative broker.
+- Real providers (SES/Twilio/FCM) behind adapter interfaces.
+- Redis‑backed rate limiting and request quotas.
+- Rich tracing spans per operation (beyond initialization).
+

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import asyncio
 from datetime import datetime, timedelta
 
+from core.exceptions import AdapterError
 from core.models import NotificationLog, NotificationType, NotificationStatus
 from core.services import NotificationService, CircuitBreaker, retry
 
@@ -97,7 +98,7 @@ class TestProviderRetry:
         }
 
         # Send the notification (should fail after retries)
-        with pytest.raises(ConnectionError):
+        with pytest.raises(AdapterError):
             await service.send_notification(notification_data)
 
         # Verify multiple attempts were made (default is 3)
