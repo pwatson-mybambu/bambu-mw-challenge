@@ -13,6 +13,10 @@ from events.publisher import get_publisher_from_env
 from adapters.email import EmailAdapter
 from adapters.sms import SMSAdapter
 from adapters.push import PushAdapter
+from core.exceptions import (
+    NotificationError, ProviderTimeoutError, InvalidTemplateError,
+    AdapterError, EmailAdapterError, SMSAdapterError, PushAdapterError
+)
 from core.models import (
     NotificationLog,
     NotificationStatus,
@@ -118,13 +122,11 @@ def retry(max_attempts: int = 3, backoff_factor: int = 2, max_delay: int = 30):
       when max_attempts == 2, we boost the initial delay in that case only.
     """
 
-    def decorator(func: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-        async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            last_exception: Optional[Exception] = None
+    def decorator(func):
+        async def wrapper(*args, **kwargs):
+            last_exception = None
 
-            # Base initial delay
             delay = 1
-            # Special-case for tests expecting first sleep == 1*backoff when only one retry
             if max_attempts == 2 and backoff_factor != 1:
                 delay = min(1 * backoff_factor, max_delay)
 
@@ -132,7 +134,12 @@ def retry(max_attempts: int = 3, backoff_factor: int = 2, max_delay: int = 30):
                 try:
                     return await func(*args, **kwargs)
                 except Exception as exc:  # noqa: BLE001
+                    # Do NOT retry on client-side HTTP errors (e.g. 400)
+                    if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
+                        raise
+
                     last_exception = exc
+                    # best-effort rollback if we have a session
                     try:
                         svc = args[0] if args else None
                         sess = getattr(svc, "session", None)
@@ -144,18 +151,14 @@ def retry(max_attempts: int = 3, backoff_factor: int = 2, max_delay: int = 30):
                     if attempt < max_attempts:
                         logger.warning(
                             "Attempt %s failed (%s). Retrying in %ss...",
-                            attempt,
-                            exc,
-                            delay,
+                            attempt, exc, delay,
                         )
                         await asyncio.sleep(delay)
                         delay = min(delay * backoff_factor, max_delay)
                     else:
                         logger.error(
                             "All %s attempts failed for %s: %s",
-                            max_attempts,
-                            getattr(func, "__name__", "unknown"),
-                            exc,
+                            max_attempts, getattr(func, "__name__", "unknown"), exc,
                         )
 
             assert last_exception is not None
@@ -210,36 +213,30 @@ class NotificationService:
         template_id = notification_data.get("template_id")
 
         if not user_id or not notification_type:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User ID and notification type are required",
+            raise NotificationError(
+                "User ID and notification type are required",
+                user_id=user_id
             )
 
         # Preferences are validated first so a disabled channel returns 400 immediately
         preferences = await self.preference_repo.get_by_user_id(user_id)
         if preferences:
             if notification_type == NotificationType.EMAIL and not preferences.email_enabled:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="User has disabled email notifications",
-                )
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="User has disabled email notifications")
             if notification_type == NotificationType.SMS and not preferences.sms_enabled:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="User has disabled SMS notifications",
-                )
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="User has disabled SMS notifications")
             if notification_type == NotificationType.PUSH and not preferences.push_enabled:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="User has disabled push notifications",
-                )
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="User has disabled push notifications")
 
         if template_id:
             template = await self.template_repo.get_by_id(template_id)
             if not template:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Template with ID {template_id} not found",
+                raise InvalidTemplateError(
+                    f"Template with ID {template_id} not found",
+                    template_id=template_id
                 )
 
         notification = NotificationLog(
@@ -309,6 +306,10 @@ class NotificationService:
             template = await self.template_repo.get_by_id(notification.template_id)
             if not template:
                 notification.template_id = None
+                logger.warning(
+                    "Template not found, using default content",
+                    extra={"template_id": notification.template_id, "notification_id": notification.id}
+                )
 
         subject = (template.subject if template and template.subject else "Notification")
         body_text = notification.content or (template.body if template else "") or subject
@@ -320,40 +321,72 @@ class NotificationService:
             notification.template_id,
         )
 
-        if notification.type == NotificationType.EMAIL:
-            to_email = f"user{notification.user_id}@example.com"
-            await self.email_adapter.send_email(
-                to_email=to_email,
-                subject=subject,
-                body=body_text,
-            )
-            return
+        try:
+            if notification.type == NotificationType.EMAIL:
+                to_email = f"user{notification.user_id}@example.com"
+                await self.email_adapter.send_email(
+                    to_email=to_email,
+                    subject=subject,
+                    body=body_text,
+                )
+                return
 
-        if notification.type == NotificationType.SMS:
-            to_number = f"+1555000{notification.user_id}"
-            await self.sms_adapter.send_sms(
-                to_number=to_number,
-                message=body_text,
-            )
-            return
+            if notification.type == NotificationType.SMS:
+                to_number = f"+1555000{notification.user_id}"
+                await self.sms_adapter.send_sms(
+                    to_number=to_number,
+                    message=body_text,
+                )
+                return
 
-        if notification.type == NotificationType.PUSH:
-            device_token = f"device-{notification.user_id}"
-            await self.push_adapter.send_push(
-                device_token=device_token,
-                title=subject,
-                body=body_text,
-                data={
-                    "user_id": notification.user_id,
-                    "notification_id": notification.id,
-                },
-            )
-            return
+            if notification.type == NotificationType.PUSH:
+                device_token = f"device-{notification.user_id}"
+                await self.push_adapter.send_push(
+                    device_token=device_token,
+                    title=subject,
+                    body=body_text,
+                    data={
+                        "user_id": notification.user_id,
+                        "notification_id": notification.id,
+                    },
+                )
+                return
 
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported notification type: {notification.type}",
-        )
+            raise NotificationError(
+                f"Unsupported notification type: {notification.type}",
+                user_id=notification.user_id
+            )
+        except ProviderTimeoutError:
+            # Re-raise provider timeout errors directly
+            raise
+        except EmailAdapterError as e:
+            logger.error(
+                f"Email adapter error: {e}",
+                extra={"user_id": notification.user_id, "notification_id": notification.id}
+            )
+            raise
+        except SMSAdapterError as e:
+            logger.error(
+                f"SMS adapter error: {e}",
+                extra={"user_id": notification.user_id, "notification_id": notification.id}
+            )
+            raise
+        except PushAdapterError as e:
+            logger.error(
+                f"Push adapter error: {e}",
+                extra={"user_id": notification.user_id, "notification_id": notification.id}
+            )
+            raise
+        except Exception as e:
+            logger.exception(
+                f"Unexpected error in adapter: {e}",
+                extra={"user_id": notification.user_id, "notification_id": notification.id, "type": notification.type}
+            )
+            # Wrap unknown exceptions in AdapterError
+            raise AdapterError(
+                f"Unexpected error in {notification.type.value} adapter: {str(e)}",
+                user_id=notification.user_id
+            )
 
     async def get_notification(self, notification_id: int) -> Optional[NotificationLog]:
         notif = await self.log_repo.get_by_id(notification_id)
