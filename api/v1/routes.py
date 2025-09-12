@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from infra.database.connection import get_db_session
 import infra.telemetry as telemetry
+import core.exceptions
 
 from .schemas import (
     Notification as NotificationSchema,
@@ -136,7 +137,52 @@ async def send_notification(
 
     # Tests expect track_send to be used on this endpoint
     with telemetry.track_send(payload.type.value):
-        log = await svc.send_notification(data)
+        try:
+            log = await svc.send_notification(data)
+
+        except HTTPException as http_exc:
+            raise http_exc
+
+        except core.exceptions.ProviderTimeoutError as e:
+            logger.warning(
+                f"Provider timeout: {e}",
+                extra={"user_id": user_id, "template_id": template_id, "type": payload.type.value}
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Notification provider timeout, please try again later"
+            )
+
+        except core.exceptions.InvalidTemplateError as e:
+            logger.error("Invalid template: %s", e, extra={"template_id": template_id})
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Template {template_id} is invalid"
+            )
+
+        except core.exceptions.UserPreferenceError as e:
+            logger.error("User preference error: %s", e, extra={"user_id": user_id})
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+        except core.exceptions.AdapterError as e:
+            logger.error(
+                "Adapter error: %s", e,
+                extra={"user_id": user_id, "type": payload.type.value}
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Notification provider error, please try again later"
+            )
+
+        except Exception as e:
+            logger.exception(
+                "Unexpected error in notification service",
+                extra={"user_id": user_id, "template_id": template_id, "type": payload.type.value}
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to send notification"
+            )
 
     return NotificationResponse(
         message="Notification queued for delivery",
@@ -321,6 +367,53 @@ async def delete_template(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+# User Preference endpoints
+@preference_router.get(
+    "/user/{user_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=UserPrefSchema,
+)
+async def get_user_preferences(
+    user_id: str = Path(..., description="The ID of the user"),
+    svc: UserPreferenceService = Depends(get_user_pref_service),
+) -> UserPrefSchema:
+    try:
+        uid = int(user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="`user_id` must be an integer.")
+
+    prefs = await svc.get_user_preferences(uid)
+    if not prefs:
+        raise HTTPException(status_code=404, detail="User preferences not found.")
+
+    return _pref_model_to_schema(prefs)
+
+
+@preference_router.put(
+    "/user/{user_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=UserPreferenceResponse,
+)
+async def update_user_preferences(
+    preferences: UserPreferenceUpdate,
+    user_id: str = Path(..., description="The ID of the user"),
+    svc: UserPreferenceService = Depends(get_user_pref_service),
+) -> UserPreferenceResponse:
+    try:
+        uid = int(user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="`user_id` must be an integer.")
+
+    data = preferences.dict(exclude_unset=True)
+    updated = await svc.update_user_preferences(uid, data)
+    await svc.session.commit()
+
+    return UserPreferenceResponse(
+        message="User preferences updated",
+        user_id=str(uid),
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -340,7 +433,6 @@ async def simulate_flow(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Channel must be one of: email, sms, push",
         )
-
     if mode not in ["success", "random_failure", "timeout"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -349,28 +441,27 @@ async def simulate_flow(
 
     uid = user_id if user_id is not None else 1
 
+    # Ensure a demo template exists
     template_name = "demo_welcome"
     template = await notif_svc.template_repo.get_by_name(template_name)
-
     if not template:
-        template_data = {
+        template = await notif_svc.create_template({
             "name": template_name,
             "subject": "Welcome to the Notification Service",
             "body": "Hello {{name}}, welcome to our service!",
             "type": CoreNotificationType(channel),
             "variables": {"name": "string"},
-        }
-        template = await notif_svc.create_template(template_data)
+        })
         await notif_svc.session.commit()
 
+    # Ensure the user has a prefs row so the demo works
     prefs = await pref_svc.get_user_preferences(uid)
     if not prefs:
-        pref_data = {
+        await pref_svc.update_user_preferences(uid, {
             "email_enabled": True,
             "sms_enabled": True,
             "push_enabled": True,
-        }
-        prefs = await pref_svc.update_user_preferences(uid, pref_data)
+        })
         await pref_svc.session.commit()
 
     notification_data = {
@@ -383,17 +474,15 @@ async def simulate_flow(
     event_id = str(uuid.uuid4())
 
     try:
-        with telemetry.track_send(channel):
-            if mode == "random_failure" and random.random() < 0.5:
-                raise Exception("Simulated random failure")
+        if mode == "random_failure" and random.random() < 0.5:
+            raise Exception("Simulated random failure")
 
-            if mode == "timeout":
-                await asyncio.sleep(2)
-                raise TimeoutError("Simulated provider timeout")
+        if mode == "timeout":
+            await asyncio.sleep(2)
+            raise TimeoutError("Simulated provider timeout")
 
-            log = await notif_svc.send_notification(notification_data)
+        log = await notif_svc.send_notification(notification_data)
 
-        telemetry.record_send_result(channel, "success")
         return {
             "status": "ok",
             "log_id": log.id,
