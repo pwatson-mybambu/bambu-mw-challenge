@@ -320,7 +320,7 @@ docker compose exec -T postgres psql -U postgres -c "CREATE DATABASE notificatio
 
 #### Run all tests:
 ```bash
-docker compose run --rm -e TEST_DATABASE_URL="postgresql+asyncpg://postgres:postgres@postgres:5432/notification_service_test" notification-service pytest
+docker compose run --rm -e TEST_DATABASE_URL="postgresql+asyncpg://postgres:postgres@postgres:5432/notification_service_test" -e DATABASE_URL="postgresql+asyncpg://postgres:postgres@postgres:5432/notification_service_test" notification-service pytest
 ```
 
 #### Notifications API

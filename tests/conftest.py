@@ -1,5 +1,10 @@
 """
-Pytest fixtures for testing the notification service.
+Pytest fixtures for the notification service.
+
+Design:
+- Unit tests: run on in-memory SQLite with a single event loop (pytest-asyncio).
+- Integration tests: run on Postgres without crossing event loops with FastAPI/TestClient.
+  Repositories get an isolated engine/session per call to avoid cross-loop futures.
 """
 
 from __future__ import annotations
@@ -7,16 +12,16 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Callable, Type, Any
 from uuid import uuid4
 
-# Import path
+# Make the project importable from tests/
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from core.models import (
@@ -36,234 +41,193 @@ from events.publisher import EventPublisher
 from main import build_app
 
 
-# ------------------------- Helpers -------------------------
+# --------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------
+
+TEST_DB_URL = os.getenv(
+    "TEST_DATABASE_URL",
+    "postgresql+asyncpg://postgres:postgres@localhost:5432/notification_service_test",
+)
 
 def _is_integration(request: pytest.FixtureRequest) -> bool:
+    """Returns True if the test resides under tests/integration."""
     return f"tests{os.sep}integration" in str(request.node.fspath)
 
 
-class _AdaptiveProxy:
+@pytest.fixture(scope="session", autouse=True)
+def _install_lazy_event_loop_policy():
     """
-    Adaptive proxy for async callsites:
-    - If there's a running loop, return coroutine (caller will await).
-    - If not, run to completion with a temporary event loop.
+    Replace the default event loop policy with a lazy one that creates and
+    installs a loop whenever asyncio.get_event_loop() is called without one.
+    This fixes sync tests that call run_until_complete(...) in Python 3.11.
     """
+    # Keep a reference to the original policy so we can restore on teardown if needed
+    original_policy = asyncio.get_event_loop_policy()
 
-    def __init__(self, factory):
-        self._factory = factory
-
-    def __getattr__(self, name):
-        async def _call_async(*args, **kwargs):
-            repo = self._factory()
-            method = getattr(repo, name)
-            return await method(*args, **kwargs)
-
-        def _adaptive(*args, **kwargs):
+    class _LazyPolicy(asyncio.DefaultEventLoopPolicy):
+        def get_event_loop(self):
             try:
-                asyncio.get_running_loop()
-                return _call_async(*args, **kwargs)
+                return super().get_event_loop()
             except RuntimeError:
-                loop = asyncio.new_event_loop()
-                try:
-                    asyncio.set_event_loop(loop)
-                    return loop.run_until_complete(_call_async(*args, **kwargs))
-                finally:
-                    try:
-                        loop.close()
-                    finally:
-                        asyncio.set_event_loop(asyncio.new_event_loop())
+                loop = self.new_event_loop()
+                self.set_event_loop(loop)
+                return loop
 
-        return _adaptive
+    asyncio.set_event_loop_policy(_LazyPolicy())
+    try:
+        yield
+    finally:
+        # Optional: restore original policy after the whole test session
+        asyncio.set_event_loop_policy(original_policy)
+
+@pytest.fixture(autouse=True, scope="function")
+def _ensure_loop_for_sync_tests(request):
+    """
+    For integration tests (sync tests calling asyncio.get_event_loop().run_until_complete):
+    always create and install a fresh event loop for the test, then close it.
+    """
+    if f"tests{os.sep}integration" not in str(request.node.fspath):
+        # Do nothing for non-integration tests (unit tests use pytest-asyncio's loop)
+        yield
+        return
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        yield
+    finally:
+        try:
+            asyncio.set_event_loop(None)
+        finally:
+            loop.close()
+
+# --------------------------------------------------------------------------------------
+# Ensure Postgres schema exists once per test session (no pytest event_loop usage)
+# --------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_pg_schema():
+    """
+    If TEST_DATABASE_URL is set, create all tables once at session start.
+    We use asyncio.run(...) here so we don't depend on pytest's event_loop fixture
+    and avoid ScopeMismatch errors.
+    """
+    if not os.getenv("TEST_DATABASE_URL"):
+        return
+
+    async def _create():
+        engine = create_async_engine(TEST_DB_URL, echo=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_create())
 
 
-# --------------------- SQLite (unit) -----------------------
+# --------------------------------------------------------------------------------------
+# Unit test setup (SQLite, single event loop managed by pytest-asyncio)
+# --------------------------------------------------------------------------------------
 
 @pytest_asyncio.fixture
-async def db_engine():
+async def db_engine() -> AsyncGenerator[AsyncEngine, None]:
+    """In-memory SQLite engine for unit tests."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    await engine.dispose()
+    try:
+        yield engine
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
 
 
 @pytest_asyncio.fixture
 async def db_session(db_engine) -> AsyncGenerator[AsyncSession, None]:
+    """AsyncSession bound to the unit SQLite engine."""
     async_session = sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
     async with async_session() as session:
         yield session
         await session.rollback()
 
 
-# ------------------- Repo fixtures ------------------------
+# --------------------------------------------------------------------------------------
+# Integration repo proxy (no creating/running loops inside a running loop)
+# --------------------------------------------------------------------------------------
+
+def _make_integration_repo_proxy(repo_cls: Type[Any]) -> Any:
+    """
+    For integration tests:
+      - If an event loop is already running: return a coroutine the caller/testing
+        context can await (TestClient path).
+      - If no loop is running: run the coroutine with asyncio.run(...).
+      - Each call creates its own AsyncEngine/Session, commits, and disposes the engine.
+        This avoids cross-loop futures and engine reuse problems.
+    """
+    class _Proxy:
+        def __getattr__(self, name: str) -> Callable[..., Any]:
+            async def _call_async(*args, **kwargs):
+                engine = create_async_engine(TEST_DB_URL, echo=False)
+                try:
+                    async_session = sessionmaker(
+                        engine, class_=AsyncSession, expire_on_commit=False
+                    )
+                    async with async_session() as session:
+                        repo = repo_cls(session)
+                        method = getattr(repo, name)
+                        result = await method(*args, **kwargs)
+                        try:
+                            await session.commit()
+                        except Exception:
+                            await session.rollback()
+                            raise
+                        return result
+                finally:
+                    await engine.dispose()
+
+            def _call(*args, **kwargs):
+                try:
+                    asyncio.get_running_loop()
+                    # A loop is running: return coroutine to be awaited by the caller.
+                    return _call_async(*args, **kwargs)
+                except RuntimeError:
+                    # No loop: run to completion here.
+                    return asyncio.run(_call_async(*args, **kwargs))
+
+            return _call
+
+    return _Proxy()
+
+
+# --------------------------------------------------------------------------------------
+# Repo fixtures (unit uses SQLite repos; integration uses proxies)
+# --------------------------------------------------------------------------------------
 
 @pytest_asyncio.fixture
 async def notification_template_repo(request, db_session) -> NotificationTemplateRepository:
     if _is_integration(request):
-        from infra.database.connection import async_session_factory
-
-        def _factory():
-            return NotificationTemplateRepository(async_session_factory())
-
-        class _IntegrationRepo(_AdaptiveProxy):
-            def __init__(self):
-                super().__init__(lambda: NotificationTemplateRepository(asyncio.get_event_loop().run_until_complete(async_session_factory().__aenter__())))  # not used
-
-            def __getattr__(self, name):
-                async def _call_async(*args, **kwargs):
-                    async with async_session_factory() as s:
-                        repo = NotificationTemplateRepository(s)
-                        method = getattr(repo, name)
-                        result = await method(*args, **kwargs)
-                        await s.commit()
-                        return result
-
-                def _adaptive(*args, **kwargs):
-                    try:
-                        asyncio.get_running_loop()
-                        return _call_async(*args, **kwargs)
-                    except RuntimeError:
-                        loop = asyncio.new_event_loop()
-                        try:
-                            asyncio.set_event_loop(loop)
-                            return loop.run_until_complete(_call_async(*args, **kwargs))
-                        finally:
-                            try:
-                                loop.close()
-                            finally:
-                                asyncio.set_event_loop(asyncio.new_event_loop())
-
-                return _adaptive
-
-        return _IntegrationRepo()
-
-    class SyncRepoProxy:
-        def __init__(self, repo):
-            self._repo = repo
-
-        def __getattr__(self, name):
-            attr = getattr(self._repo, name)
-            if asyncio.iscoroutinefunction(attr):
-                def adaptive(*args, **kwargs):
-                    try:
-                        asyncio.get_running_loop()
-                        return attr(*args, **kwargs)
-                    except RuntimeError:
-                        loop = asyncio.new_event_loop()
-                        try:
-                            asyncio.set_event_loop(loop)
-                            return loop.run_until_complete(attr(*args, **kwargs))
-                        finally:
-                            try:
-                                loop.close()
-                            finally:
-                                asyncio.set_event_loop(asyncio.new_event_loop())
-                return adaptive
-            return attr
-
-    return SyncRepoProxy(NotificationTemplateRepository(db_session))
-
+        return _make_integration_repo_proxy(NotificationTemplateRepository)
+    return NotificationTemplateRepository(db_session)
 
 @pytest_asyncio.fixture
 async def user_preference_repo(request, db_session) -> UserPreferenceRepository:
     if _is_integration(request):
-        from infra.database.connection import async_session_factory
-
-        class _IntegrationRepo:
-            def __getattr__(self, name):
-                async def _call_async(*args, **kwargs):
-                    async with async_session_factory() as s:
-                        repo = UserPreferenceRepository(s)
-                        method = getattr(repo, name)
-                        result = await method(*args, **kwargs)
-                        await s.commit()
-                        return result
-
-                def _adaptive(*args, **kwargs):
-                    try:
-                        asyncio.get_running_loop()
-                        return _call_async(*args, **kwargs)
-                    except RuntimeError:
-                        loop = asyncio.new_event_loop()
-                        try:
-                            asyncio.set_event_loop(loop)
-                            return loop.run_until_complete(_call_async(*args, **kwargs))
-                        finally:
-                            try:
-                                loop.close()
-                            finally:
-                                asyncio.set_event_loop(asyncio.new_event_loop())
-                return _adaptive
-
-        return _IntegrationRepo()
-
-    # unit
-    class SyncRepoProxy:
-        def __init__(self, repo):
-            self._repo = repo
-
-        def __getattr__(self, name):
-            attr = getattr(self._repo, name)
-            if asyncio.iscoroutinefunction(attr):
-                def adaptive(*args, **kwargs):
-                    try:
-                        asyncio.get_running_loop()
-                        return attr(*args, **kwargs)
-                    except RuntimeError:
-                        loop = asyncio.new_event_loop()
-                        try:
-                            asyncio.set_event_loop(loop)
-                            return loop.run_until_complete(attr(*args, **kwargs))
-                        finally:
-                            try:
-                                loop.close()
-                            finally:
-                                asyncio.set_event_loop(asyncio.new_event_loop())
-                return adaptive
-            return attr
-
-    return SyncRepoProxy(UserPreferenceRepository(db_session))
-
+        return _make_integration_repo_proxy(UserPreferenceRepository)
+    return UserPreferenceRepository(db_session)
 
 @pytest_asyncio.fixture
 async def notification_log_repo(request, db_session) -> NotificationLogRepository:
     if _is_integration(request):
-        from infra.database.connection import async_session_factory
-
-        class _IntegrationRepo:
-            def __getattr__(self, name):
-                async def _call_async(*args, **kwargs):
-                    async with async_session_factory() as s:
-                        repo = NotificationLogRepository(s)
-                        method = getattr(repo, name)
-                        result = await method(*args, **kwargs)
-                        await s.commit()
-                        return result
-
-                def _adaptive(*args, **kwargs):
-                    try:
-                        asyncio.get_running_loop()
-                        return _call_async(*args, **kwargs)
-                    except RuntimeError:
-                        loop = asyncio.new_event_loop()
-                        try:
-                            asyncio.set_event_loop(loop)
-                            return loop.run_until_complete(_call_async(*args, **kwargs))
-                        finally:
-                            try:
-                                loop.close()
-                            finally:
-                                asyncio.set_event_loop(asyncio.new_event_loop())
-                return _adaptive
-
-        return _IntegrationRepo()
-
+        return _make_integration_repo_proxy(NotificationLogRepository)
     return NotificationLogRepository(db_session)
 
 
-# ------------------- Publisher mock ----------------------
+# --------------------------------------------------------------------------------------
+# Event publisher mock
+# --------------------------------------------------------------------------------------
 
 @pytest.fixture
 def mock_event_publisher() -> EventPublisher:
@@ -281,12 +245,14 @@ def mock_event_publisher() -> EventPublisher:
             "routing_key": routing_key,
         }
 
-    publisher.publish = mock_publish
-    publisher.published_events = published_events
+    publisher.publish = mock_publish  # type: ignore[attr-defined]
+    publisher.published_events = published_events  # type: ignore[attr-defined]
     return publisher
 
 
-# ------------------- Sample fixtures ---------------------
+# --------------------------------------------------------------------------------------
+# Sample data fixtures — async and always return ORM objects (unit & integration)
+# --------------------------------------------------------------------------------------
 
 def _new_user_id() -> int:
     return int(uuid4().int % 900000) + 100000
@@ -294,21 +260,10 @@ def _new_user_id() -> int:
 
 @pytest_asyncio.fixture
 async def sample_template(request, notification_template_repo, db_session) -> NotificationTemplate:
-    if _is_integration(request):
-        from infra.database.connection import async_session_factory
-        async with async_session_factory() as s:
-            repo = NotificationTemplateRepository(s)
-            obj = NotificationTemplate(
-                name=f"test_template_{uuid4().hex[:8]}",
-                subject="Test Subject",
-                body="Hello, {{name}}!",
-                type=NotificationType.EMAIL,
-                variables={"name": "string"},
-            )
-            await repo.create(obj)
-            await s.commit()
-            return obj
-
+    """
+    Create a NotificationTemplate via repo/proxy and return the ORM object.
+    Unit path: ensure id is visible by flush/refresh/commit on the shared session.
+    """
     obj = NotificationTemplate(
         name=f"test_template_{uuid4().hex[:8]}",
         subject="Test Subject",
@@ -316,100 +271,109 @@ async def sample_template(request, notification_template_repo, db_session) -> No
         type=NotificationType.EMAIL,
         variables={"name": "string"},
     )
-    await notification_template_repo.create(obj)
-    await db_session.commit()
+
+    created = notification_template_repo.create(obj)
+    if asyncio.iscoroutine(created):
+        await created
+
+    if not _is_integration(request):
+        await db_session.flush()
+        await db_session.refresh(obj)
+        await db_session.commit()
+
     return obj
 
 
 @pytest_asyncio.fixture
 async def sample_user_preference(request, user_preference_repo, db_session) -> UserPreference:
-    if _is_integration(request):
-        from infra.database.connection import async_session_factory
-        async with async_session_factory() as s:
-            repo = UserPreferenceRepository(s)
-            obj = UserPreference(
-                user_id=_new_user_id(),
-                email_enabled=True,
-                sms_enabled=True,
-                push_enabled=True,
-            )
-            await repo.create(obj)
-            await s.commit()
-            return obj
-
+    """
+    Create a UserPreference via repo/proxy and return the ORM object.
+    """
     obj = UserPreference(
         user_id=_new_user_id(),
         email_enabled=True,
         sms_enabled=True,
         push_enabled=True,
     )
-    await user_preference_repo.create(obj)
-    await db_session.commit()
+
+    created = user_preference_repo.create(obj)
+    if asyncio.iscoroutine(created):
+        await created
+
+    if not _is_integration(request):
+        await db_session.flush()
+        await db_session.refresh(obj)
+        await db_session.commit()
+
     return obj
 
 
 @pytest_asyncio.fixture
-async def sample_notification(request, notification_log_repo, sample_template, db_session) -> NotificationLog:
-    if _is_integration(request):
-        from infra.database.connection import async_session_factory
-        async with async_session_factory() as s:
-            repo = NotificationLogRepository(s)
-            obj = NotificationLog(
-                user_id=_new_user_id(),
-                template_id=sample_template.id,
-                type=NotificationType.EMAIL,
-                status=NotificationStatus.PENDING,
-                content="Hello, Test User!",
-            )
-            await repo.create(obj)
-            await s.commit()
-            return obj
-
+async def sample_notification(
+    request,
+    notification_log_repo,
+    sample_template: NotificationTemplate,
+    sample_user_preference: UserPreference,
+    db_session,
+) -> NotificationLog:
+    """
+    Create a NotificationLog via repo/proxy and return the ORM object.
+    """
     obj = NotificationLog(
-        user_id=_new_user_id(),
-        template_id=sample_template.id,
+        user_id=int(sample_user_preference.user_id),
+        template_id=int(sample_template.id),
         type=NotificationType.EMAIL,
         status=NotificationStatus.PENDING,
         content="Hello, Test User!",
     )
-    await notification_log_repo.create(obj)
-    await db_session.commit()
+
+    created = notification_log_repo.create(obj)
+    if asyncio.iscoroutine(created):
+        await created
+
+    if not _is_integration(request):
+        await db_session.flush()
+        await db_session.refresh(obj)
+        await db_session.commit()
+
     return obj
 
 
-# ------------- Reset de base por prueba (integration) ---
+# --------------------------------------------------------------------------------------
+# Integration DB cleanup per test — uses a temp engine in THIS fixture's loop
+# --------------------------------------------------------------------------------------
 
-@pytest.fixture(autouse=True)
-def _clean_pg_per_test(request):
-    if _is_integration(request) and os.getenv("TEST_DATABASE_URL"):
-        from infra.database.connection import async_session_factory
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_pg_per_test(request):
+    """
+    For integration tests: TRUNCATE all tables before each test using a temporary engine
+    created in this fixture's loop (does not touch the app engine/loop).
+    """
+    if not _is_integration(request):
+        return
 
-        async def _truncate():
-            async with async_session_factory() as s:
-                # TRUNCATE con CASCADE para respetar FKs
+    engine = create_async_engine(TEST_DB_URL, echo=False)
+    try:
+        async with engine.begin() as conn:
+            for tbl in ("notification_logs", "notification_templates", "user_preferences"):
                 try:
-                    await s.execute(text("TRUNCATE TABLE notification_logs RESTART IDENTITY CASCADE"))
+                    await conn.execute(text(f'TRUNCATE TABLE "{tbl}" RESTART IDENTITY CASCADE'))
                 except Exception:
+                    # Ignore if table doesn't exist (fresh DB)
                     pass
-                try:
-                    await s.execute(text("TRUNCATE TABLE notification_templates RESTART IDENTITY CASCADE"))
-                except Exception:
-                    pass
-                try:
-                    await s.execute(text("TRUNCATE TABLE user_preferences RESTART IDENTITY CASCADE"))
-                except Exception:
-                    pass
-                await s.commit()
-
-        asyncio.run(_truncate())
+    finally:
+        await engine.dispose()
 
 
-# ------------------ FastAPI app & client -----------------
+# --------------------------------------------------------------------------------------
+# FastAPI app & TestClient
+# --------------------------------------------------------------------------------------
 
 @pytest.fixture
 def app(mock_event_publisher):
     app = build_app()
 
+    # Fresh DB session per request
     from infra.database.connection import get_db_session as real_get_db_session
     from infra.database.connection import async_session_factory
 
