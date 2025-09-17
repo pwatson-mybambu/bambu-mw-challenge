@@ -26,8 +26,8 @@ curl -s -X POST "http://localhost:8000/api/v1/dev/simulate-flow?channel=email&mo
 curl -s localhost:8000/metrics/ | grep notification_ | sort
 
 # 6) Open API docs
-#    Swagger UI: http://localhost:8000/docs
-#    ReDoc:      http://localhost:8000/redoc
+#    Swagger UI: http://localhost:8000/api/v1/docs
+#    ReDoc:      http://localhost:8000/api/v1/redoc
 ```
 
 > Logs will show the **provider mocks** sending, the **consumer** handling events, and **graceful shutdown** when stopping the container.
@@ -175,17 +175,17 @@ Base URL: `http://localhost:8000`
 - `GET /health/ready` — DB + broker ready
 - `GET /health/startup` — app initialized
 - `GET /metrics/` — Prometheus metrics
-- `GET /docs` (`/openapi.json`, `/redoc`) — API docs
+- `GET /api/v1/docs` (`/api/v1/openapi.json`, `/api/v1/redoc`) — API docs
 
 ### Notifications
 - `POST /api/v1/notifications/send`
   ```json
-  {
-    "user_id": 1,
-    "template_name": "demo_welcome",
-    "context": {"name": "Jean"},
-    "channel": "email"  // "sms" | "push"
-  }
+    {
+      "user_id": "1",
+      "template_id": "1",
+      "type": "email",
+      "content": "Hello"
+    }
   ```
 - `GET /api/v1/notifications/{id}`
 - `GET /api/v1/notifications/user/{user_id}?limit=50`
@@ -267,7 +267,7 @@ docker compose logs -f
 # Publish via simulate-flow (see above) or send directly:
 curl -s -X POST http://localhost:8000/api/v1/notifications/send \
   -H "Content-Type: application/json" \
-  -d '{"user_id":1,"template_name":"demo_welcome","context":{"name":"Jean"},"channel":"email"}'
+  -d '{"user_id": "1", "template_id": "1", "type": "email", "content": "Hello"}'
 ```
 
 ---

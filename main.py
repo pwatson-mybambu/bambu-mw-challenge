@@ -149,9 +149,9 @@ def build_app() -> FastAPI:
         title="Notification Service API",
         description="API for managing notifications, templates, and user preferences",
         version="1.0.0",
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        docs_url="/api/v1/docs",
+        redoc_url="/api/v1/redoc",
+        openapi_url="/api/v1/openapi.json",
         lifespan=lifespan,
     )
 

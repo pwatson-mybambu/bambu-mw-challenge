@@ -56,7 +56,7 @@ Base URL: `http://localhost:8000`
 - `GET /health/startup` — startup complete gate
 - `GET /health/ready` — readiness (DB & RabbitMQ probed; fails while draining)
 - `GET /metrics` — Prometheus exposition
-- **Docs**: `GET /api/docs` (Swagger UI), `GET /api/redoc`, `GET /api/openapi.json`
+- **Docs**: `GET /api/v1/docs` (Swagger UI), `GET /api/v1/redoc`, `GET /api/v1/openapi.json`
 
 ### Notifications (`/api/v1/notifications`)
 - `POST /send` → **202 Accepted**
@@ -193,7 +193,7 @@ Base URL: `http://localhost:8000`
 
 ## Operations
 
-- **Docs**: `/api/docs`, `/api/redoc`, `/api/openapi.json`
+- **Docs**: `/api/v1/docs`, `/api/v1/redoc`, `/api/v1/openapi.json`
 - **Health**: `/health/live`, `/health/startup`, `/health/ready`
 - **Metrics**: `/metrics`
 - **Shutdown**: container sends SIGTERM → service drains → exits cleanly
