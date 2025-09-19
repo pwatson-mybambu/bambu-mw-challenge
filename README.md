@@ -11,6 +11,9 @@ A production‑minded microservice for managing notifications, templates, and us
 # 1) Bring everything up
 docker compose up --build -d
 
+# 1.5) Ensure the DB exists (ignore "already exists" error)
+docker compose exec -T postgres psql -U postgres -c "CREATE DATABASE notification_service;"
+
 # 2) Update the database
 docker compose run --rm notification-service alembic upgrade head
 
