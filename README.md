@@ -177,12 +177,34 @@ Base URL: `http://localhost:8000`
 - `GET /metrics/` — Prometheus metrics
 - `GET /api/v1/docs` (`/api/v1/openapi.json`, `/api/v1/redoc`) — API docs
 
+### Templates
+- `GET /api/v1/templates?cursor=&limit=`
+- `POST /api/v1/templates`
+  ```json
+    {
+      "name": "template 1",
+      "subject": "Subject",
+      "body": "Some Body",
+      "type": "email",
+      "variables": {}
+    }
+  ```
+   ```json
+    {
+     "message": "Template created",
+     "template_id": "1"
+    }
+  ```
+- `GET /api/v1/templates/{id}`
+- `PUT /api/v1/templates/{id}`
+- `DELETE /api/v1/templates/{id}`
+
 ### Notifications
 - `POST /api/v1/notifications/send`
   ```json
     {
       "user_id": "1",
-      "template_id": "1",
+      "template_id": "<template_id>",
       "type": "email",
       "content": "Hello"
     }
@@ -190,13 +212,6 @@ Base URL: `http://localhost:8000`
 - `GET /api/v1/notifications/{id}`
 - `GET /api/v1/notifications/user/{user_id}?limit=50`
 - `PUT /api/v1/notifications/{id}/status`
-
-### Templates
-- `GET /api/v1/templates?cursor=&limit=`
-- `POST /api/v1/templates` — create
-- `GET /api/v1/templates/{id}`
-- `PUT /api/v1/templates/{id}`
-- `DELETE /api/v1/templates/{id}`
 
 ### User Preferences
 - `GET /api/v1/preferences/user/{user_id}`
