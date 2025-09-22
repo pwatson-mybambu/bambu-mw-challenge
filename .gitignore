@@ -1,0 +1,78 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+.envrc
+
+# Docker / Compose
+docker-compose.override.yml
+docker-compose.*.local.yml
+*.pid
+*.pid.lock
+# Local volumes & runtime data (adjust to your project)
+volumes/
+**/volumes/
+data/
+**/data/
+logs/
+**/logs/
+*.log
+
+# Python (remove if not needed)
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.eggs/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+pip-wheel-metadata/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.*
+htmlcov/
+.mypy_cache/
+.pytype/
+.dmypy.json
+.pyre/
+
+# Node / JS (remove if not needed)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+dist/
+build/
+.cache/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.iml
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*~
+.~*
+
+# Misc
+coverage/
+tmp/
+temp/
+.cache/
+
+# Old code
+/old_code
